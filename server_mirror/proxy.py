@@ -95,8 +95,16 @@ class MirrorHTTPServer(ThreadingHTTPServer):
             if settings.max_upstreams > 0
             else None
         )
+        # 后台清理：定期清过期元数据 + 把总量压回上限。
+        # 缓存以前只靠请求驱动清理，长期只读的不可变文件（jar / 安装包）
+        # 不会过期，磁盘只会一直涨。
+        self.cache.start_maintenance(
+            settings.metadata_ttl,
+            interval=getattr(settings, "cache_clean_interval", 600.0),
+        )
 
     def server_close(self) -> None:  # noqa: D401 - 停后台线程并关库
+        self.cache.stop_maintenance()
         if self.probe is not None:
             self.probe.stop()
         if self.relay is not None:

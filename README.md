@@ -95,6 +95,23 @@ GitHub 资产 302 到 `objects.githubusercontent.com` 时由服务端跟随（�
   （`maven-metadata.xml`）也算元数据，其余 jar 长期缓存；
 - 未识别前缀 404，绝不回落到直连。
 
+### 缓存容量与自动清理
+
+磁盘缓存有**两道闸**，避免占满磁盘：
+
+1. **容量上限**：`MIRROR_MAX_CACHE_BYTES`（默认 **10 GiB**）。写入后若超限，
+   按 mtime 从旧到新淘汰，直到回到上限内；单文件超过 `MIRROR_MAX_FILE_BYTES`
+   （默认 1 GiB）直接不进缓存，但仍会原样转发给客户端。
+2. **后台清理线程**：每 `MIRROR_CACHE_CLEAN_INTERVAL`（默认 600 秒）跑一次
+   ——清残留临时文件、清过期元数据、再把总量压回上限。
+
+> 为什么需要后台清理：jar / 安装包这类**不可变文件没有 TTL，永远不会自己过期**。
+> 早先只在「写入时」淘汰，所以镜像只要长期被读、没有新写入，缓存就会一直涨到磁盘满。
+> 现在启动/定时都会主动压缩，进程刚起来也会先跑一次，把上次遗留的膨胀压回去。
+
+看板 `/page/status` 的「缓存」页会显示水位百分比、上限、LRU 淘汰量与会话清扫量；
+`/api/stats/cache` 返回同一份数据（`bytes` / `max_bytes` / `used_pct` / `evicted_bytes` / `swept_bytes`）。
+
 ### 版本门槛（0.7.0）
 
 客户端请求带 `X-OffCraft-Version`（兼容 `?v=`）时，若低于 `MIRROR_UPDATE_MIN_VERSION`：
@@ -116,7 +133,9 @@ GitHub 资产 302 到 `objects.githubusercontent.com` 时由服务端跟随（�
 | `MIRROR_CACHE_DIR` | `./cache` | 磁盘缓存目录 |
 | `MIRROR_TOKEN` | 空 | 非空时校验 `X-OffCraft-Token` |
 | `MIRROR_METADATA_TTL` | `600` | 元数据 / Modrinth 响应缓存秒数 |
-| `MIRROR_MAX_CACHE_BYTES` | `0` | 缓存上限，0 = 不限 |
+| `MIRROR_MAX_CACHE_BYTES` | `10737418240`（10 GiB） | 缓存总量上限，超了按 mtime LRU 淘汰；0 = 不限（不推荐） |
+| `MIRROR_MAX_FILE_BYTES` | `1073741824`（1 GiB） | 单文件超过它就不进缓存（仍正常转发） |
+| `MIRROR_CACHE_CLEAN_INTERVAL` | `600` | 后台清理间隔（秒），0 = 关闭后台清理 |
 | `MIRROR_DATA_DIR` | `../db/CrMcDownload` | 持久数据根目录（启动时自动创建） |
 | `MIRROR_DB_PATH` | `<DATA_DIR>/mirror.db` | 联机 SQLite 路径 |
 | `MIRROR_POPULAR_DATA` | `<DATA_DIR>/popular_servers.json` | 榜单为空时导入的种子 |

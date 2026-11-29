@@ -179,5 +179,107 @@ class TempFileTest(unittest.TestCase):
             )
 
 
+class MaintenanceTest(unittest.TestCase):
+    """后台清理：不可变文件没有 TTL，必须靠主动压缩才不涨。"""
+
+    def _fill(self, cache: Cache, *, count: int = 3, size: int = 40) -> list[Path]:
+        paths: list[Path] = []
+        for index, name in enumerate("abc"[:count]):
+            target = cache.path_for(f"libs/{name}.jar")
+            tmp_path, fh = cache.begin_write(target)
+            fh.write(b"x" * size)
+            fh.close()
+            cache.commit(tmp_path, target, size=size)
+            _age(target, 100 - index)
+            paths.append(target)
+        return paths
+
+    def test_enforce_limit_evicts_immutable_files(self) -> None:
+        """不可变文件不会被 sweep 清掉，但超上限时必须被压缩。"""
+        with TemporaryDirectory() as tmp:
+            cache = Cache(tmp, max_bytes=100)
+            self._fill(cache)
+            # 模拟「上限被调小」：不可变文件不会自己过期
+            cache.max_bytes = 50
+            removed = cache.enforce_limit()
+            self.assertGreater(removed, 0)
+            self.assertLessEqual(cache.total_bytes(refresh=True), 50)
+
+    def test_enforce_limit_noop_without_cap(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cache = Cache(tmp, max_bytes=0)
+            self._fill(cache)
+            self.assertEqual(cache.enforce_limit(), 0)
+            self.assertEqual(cache.total_bytes(refresh=True), 120)
+
+    def test_maintain_reports_all_three_stages(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cache = Cache(tmp, max_bytes=1000)
+            self._fill(cache)
+            # 一个过期的元数据文件 + 一个残留临时文件
+            meta = cache.path_for("meta/mc/game/version_manifest_v2.json")
+            meta.parent.mkdir(parents=True, exist_ok=True)
+            meta.write_bytes(b"old")
+            _age(meta, 7200)
+            stale_tmp = cache.path_for("libs/z.jar").with_name("z.jar.1.2.dead.tmp")
+            stale_tmp.write_bytes(b"half")
+            _age(stale_tmp, 7200)
+            # 收紧上限后再维护：此时才需要真正压缩
+            cache.max_bytes = 50
+            report = cache.maintain(ttl=60)
+            self.assertGreater(report["purged"], 0, "应清理残留临时文件")
+            self.assertGreater(report["swept"], 0, "应清理过期元数据")
+            self.assertGreater(report["evicted"], 0, "应压缩到容量上限")
+            self.assertFalse(meta.exists())
+            self.assertFalse(stale_tmp.exists())
+            self.assertLessEqual(cache.total_bytes(refresh=True), 50)
+
+    def test_background_thread_keeps_cache_capped(self) -> None:
+        """启动后台线程后，即使没人访问也会把超限的缓存压回去。"""
+        with TemporaryDirectory() as tmp:
+            cache = Cache(tmp, max_bytes=100)
+            self._fill(cache)
+            cache.max_bytes = 40  # 收紧上限
+            cache.start_maintenance(ttl=60, interval=0.05)
+            try:
+                deadline = time.time() + 5
+                while time.time() < deadline:
+                    if cache.total_bytes(refresh=True) <= 40:
+                        break
+                    time.sleep(0.05)
+                self.assertLessEqual(cache.total_bytes(refresh=True), 40)
+            finally:
+                cache.stop_maintenance()
+
+    def test_stop_maintenance_is_idempotent(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cache = Cache(tmp, max_bytes=100)
+            cache.start_maintenance(ttl=60, interval=0.05)
+            cache.stop_maintenance()
+            cache.stop_maintenance()  # 重复调用不应报错
+            self.assertIsNone(cache._sweeper)
+            self.assertIsNone(cache._sweeper_stop)
+
+    def test_stop_without_start(self) -> None:
+        with TemporaryDirectory() as tmp:
+            Cache(tmp).stop_maintenance()  # 未启动也能安全调用
+
+    def test_stats_reports_used_pct(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cache = Cache(tmp, max_bytes=100)
+            target = cache.path_for("libs/a.jar")
+            tmp_path, fh = cache.begin_write(target)
+            fh.write(b"x" * 50)
+            fh.close()
+            cache.commit(tmp_path, target, size=50)
+            stats = cache.stats()
+            self.assertEqual(stats["bytes"], 50)
+            self.assertEqual(stats["max_bytes"], 100)
+            self.assertEqual(stats["used_pct"], 50)
+            # 未设上限时水位为 0，避免看板显示 NaN
+            uncapped = Cache(tmp)
+            self.assertEqual(uncapped.stats()["used_pct"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

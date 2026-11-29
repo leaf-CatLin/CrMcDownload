@@ -109,6 +109,7 @@ export interface CacheStats {
   bytes?: number;
   max_bytes?: number;
   max_file_bytes?: number;
+  used_pct?: number;
   evicted_bytes?: number;
   swept_bytes?: number;
 }

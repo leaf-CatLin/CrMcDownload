@@ -1,10 +1,12 @@
 """磁盘缓存：路径映射、TTL、容量上限、过期回收与原子写。
 
-容量策略（对应 Issue #1 P1“缓存容量限制未生效”）：
+容量策略：
 
 * 单文件超限不进缓存，但仍会原样转发给客户端；
 * 总量超限时按 mtime 从旧到新淘汰（LRU）；
-* 过期元数据、残留临时文件由 :meth:`Cache.sweep_expired` 定期清掉；
+* 后台清理线程（:meth:`Cache.start_maintenance`）定期扫过期元数据、残留临时文件，
+  并**主动把总量压回上限**——不可变文件（jar / 安装包）本身不会过期，
+  以前只在写入时淘汰，长期只读会让缓存一直涨；
 * 磁盘写满时 :meth:`Cache.free_space` 清临时文件并压缩到容量一半。
 
 临时文件名带 ``pid + 线程号 + 随机后缀``，同一进程内多个线程写
@@ -61,6 +63,9 @@ class Cache:
         self._total: int | None = None
         self._writing: set[Path] = set()
         self._last_sweep = 0.0
+        #: 后台清理线程（``None`` = 未启动）
+        self._sweeper: threading.Thread | None = None
+        self._sweeper_stop: threading.Event | None = None
 
     # ------------------------------------------------------------- 路径
     def path_for(self, key: str) -> Path:
@@ -219,6 +224,66 @@ class Cache:
             removed += self.evict(target=self.max_bytes // 2)
         return removed
 
+    def enforce_limit(self) -> int:
+        """把总量压回 ``max_bytes`` 以内（未设上限时什么都不做）。
+
+        不可变文件（jar / 安装包）没有 TTL，不会自己过期；只靠写入时淘汰的话，
+        长期只读的镜像会一直涨。后台线程与每次写入后都会调用这里兜底。
+        """
+        if not self.max_bytes:
+            return 0
+        try:
+            return self.evict()
+        except OSError:
+            return 0
+
+    # --------------------------------------------------------------- 维护
+    def maintain(self, ttl: int, *, now: float | None = None) -> dict[str, int]:
+        """一次完整维护：清残留临时文件 → 清过期元数据 → 压缩到容量上限。
+
+        返回各项释放的字节数，便于日志与 ``/api/stats/cache`` 观察。
+        """
+        # 临时文件超过 1 小时仍残留，一定是写入中断留下的垃圾
+        purged = self.purge_temp(max_age=3600.0)
+        swept = self.sweep_expired(ttl, min_interval=0.0, now=now)
+        evicted = self.enforce_limit()
+        return {"purged": purged, "swept": swept, "evicted": evicted}
+
+    def start_maintenance(self, ttl: int, *, interval: float = 600.0) -> None:
+        """启动后台清理线程（守护线程，随进程退出）。
+
+        以前清理完全靠请求驱动：只要没人访问就不会触发；现在改成定时任务，
+        即使长期空转也能保证缓存不超上限。
+        """
+        if self._sweeper is not None or interval <= 0:
+            return
+        stop = threading.Event()
+        self._sweeper_stop = stop
+
+        def _loop() -> None:
+            # 进程刚起来先跑一次，把上次遗留的膨胀压回去
+            while not stop.is_set():
+                try:
+                    self.maintain(ttl)
+                except Exception:  # noqa: BLE001 - 清理失败不能拖垮服务
+                    pass
+                stop.wait(interval)
+
+        thread = threading.Thread(target=_loop, name="cache-cleaner", daemon=True)
+        self._sweeper = thread
+        thread.start()
+
+    def stop_maintenance(self) -> None:
+        """停止后台清理线程（幂等）。"""
+        stop = self._sweeper_stop
+        if stop is not None:
+            stop.set()
+        thread = self._sweeper
+        if thread is not None:
+            thread.join(timeout=2.0)
+        self._sweeper = None
+        self._sweeper_stop = None
+
     def remove(self, path: Path) -> None:
         try:
             size = path.stat().st_size
@@ -233,12 +298,16 @@ class Cache:
                 self._total = max(0, self._total - size)
 
     def stats(self) -> dict[str, int]:
-        """给 /health 用的容量快照。"""
+        """给 /health 与看板用的容量快照。"""
         total = self.total_bytes()
+        used_pct = 0
+        if self.max_bytes:
+            used_pct = min(100, round(total / self.max_bytes * 100))
         return {
             "bytes": total,
             "max_bytes": self.max_bytes,
             "max_file_bytes": self.max_file_bytes,
+            "used_pct": used_pct,
             "evicted_bytes": self.evicted_bytes,
             "swept_bytes": self.swept_bytes,
         }
@@ -276,8 +345,7 @@ class Cache:
         with self._lock:
             if self._total is not None:
                 self._total += int(size)
-        if self.max_bytes:
-            self.evict(keep=path)
+        self.enforce_limit()
 
     def _replace(self, tmp: Path, path: Path) -> None:
         """把临时文件换到目标位置；并发/占用时短暂重试。"""

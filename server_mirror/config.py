@@ -95,9 +95,11 @@ class Settings:
     metadata_ttl: int = 600
     proxy: str = ""
     upstreams: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_UPSTREAMS))
-    max_cache_bytes: int = 0  # 0 = 不限
+    max_cache_bytes: int = 10 * 1024 * 1024 * 1024  # 默认 10 GiB，0 = 不限
     #: 单个文件超过这个大小就不进缓存（仍会正常转发），默认 1 GiB
     max_file_bytes: int = 1024 * 1024 * 1024
+    #: 后台清理间隔（秒）：定期清过期元数据 + 把总量压回 ``max_cache_bytes``
+    cache_clean_interval: float = 600.0
     #: 同时进行的上游回源请求上限，0 表示不限
     max_upstreams: int = 8
     #: 同一个键正在回源时，其他请求最多等多久（秒）
@@ -186,8 +188,9 @@ class Settings:
             metadata_ttl=_int(env, "MIRROR_METADATA_TTL", 600),
             proxy=env.get("UPSTREAM_PROXY", ""),
             upstreams=upstreams,
-            max_cache_bytes=_int(env, "MIRROR_MAX_CACHE_BYTES", 0),
+            max_cache_bytes=_int(env, "MIRROR_MAX_CACHE_BYTES", 10 * 1024 * 1024 * 1024),
             max_file_bytes=_int(env, "MIRROR_MAX_FILE_BYTES", 1024 * 1024 * 1024),
+            cache_clean_interval=_float(env, "MIRROR_CACHE_CLEAN_INTERVAL", 600.0),
             max_upstreams=_int(env, "MIRROR_MAX_UPSTREAM", 8),
             flight_wait=_float(env, "MIRROR_FLIGHT_WAIT", 60.0),
             upstream_wait=_float(env, "MIRROR_UPSTREAM_WAIT", 30.0),
