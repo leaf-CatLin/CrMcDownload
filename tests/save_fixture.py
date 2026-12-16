@@ -83,8 +83,16 @@ def _chunk_tree(
     with_chest: bool = True,
     with_structure: bool = True,
     data_version: int = 3700,
+    ground: list[int] | None = None,
 ) -> dict:
-    """造一个区块：岩石地面 + 草方块 + 空气，外加高度图与方块实体。"""
+    """造一个区块：岩石地面 + 草方块 + 空气，外加高度图与方块实体。
+
+    ``ground`` 是 256 项、索引 ``z * 16 + x`` 的**绝对地面 Y**；给 ``None`` 时
+    整块地都是平的 ``GROUND_Y``（既有测试断言 ``min_ground == max_ground``，
+    所以默认必须保持平的）。测试 / 截图脚本要起伏地形时传一份进来。
+    """
+    if ground is None:
+        ground = [GROUND_Y] * 256
     sections: list[dict] = []
     for section_y in range(-4, 20):
         base_y = section_y * 16
@@ -98,19 +106,20 @@ def _chunk_tree(
                     biomes=["minecraft:plains"],
                 )
             )
-        elif base_y <= GROUND_Y < base_y + 16:
-            # 地表区段：石头 / 泥土 / 草方块 / 空气
+        elif base_y <= max(ground) and min(ground) < base_y + 16:
+            # 地表区段：石头 / 泥土 / 草方块 / 空气（逐列按各自地面高度）
             palette = ["minecraft:air", "minecraft:stone", "minecraft:dirt", "minecraft:grass_block"]
             indices = []
             for y in range(16):
                 world_y = base_y + y
-                for _z in range(16):
-                    for _x in range(16):
-                        if world_y < GROUND_Y - 3:
+                for z in range(16):
+                    for x in range(16):
+                        column = ground[z * 16 + x]
+                        if world_y < column - 3:
                             indices.append(1)
-                        elif world_y < GROUND_Y:
+                        elif world_y < column:
                             indices.append(2)
-                        elif world_y == GROUND_Y:
+                        elif world_y == column:
                             indices.append(3)
                         else:
                             indices.append(0)
@@ -136,7 +145,7 @@ def _chunk_tree(
     # 1.18+ 高度图存的是"相对世界最低 Y 的偏移"：最低区段 yPos=-4 → 世界底 -64，
     # 所以地面 Y=64 的"地表上方第一格空气"= 65，存进去要 +64 = 129。
     min_y = -4 * 16
-    heightmap = encode_heightmap([GROUND_Y + 1 - min_y] * 256)
+    heightmap = encode_heightmap([value + 1 - min_y for value in ground])
     tree: dict[str, Any] = {
         "DataVersion": data_version,
         "xPos": cx,
@@ -440,12 +449,47 @@ class SaveFixture:
         return self.root / "dimensions" / "minecraft" / "overworld" / "region" / "r.0.0.mca"
 
 
-def build_save(root: Path | str, *, seed: int | None = None, data_version: int = 3700) -> SaveFixture:
-    """在 ``root`` 下造一份完整的合成存档。"""
+def _relief_ground(seed: int = 0) -> list[int]:
+    """256 项起伏地面（索引 ``z * 16 + x``）：两道正弦小丘 + 一个低于海平面的坑。
+
+    纯整数实现，不用 ``math.sin``——免得 flake 之类的环境差异让"期望值"漂移；
+    这里只是给预览图造点层次，不需要真地形。
+    """
+    values: list[int] = []
+    for z in range(16):
+        for x in range(16):
+            wx = x + seed
+            wz = z + seed
+            # 三角波当正弦用：周期 16，幅度 6，够看出明暗
+            hill = 3 - abs(8 - wx % 16) // 2 - abs(8 - wz % 16) // 3
+            value = GROUND_Y + hill
+            # 一小片洼地，能画出水色（低于 SEA_LEVEL=63）
+            if 9 <= x <= 12 and 9 <= z <= 12:
+                value = 60
+            values.append(value)
+    return values
+
+
+def build_save(
+    root: Path | str,
+    *,
+    seed: int | None = None,
+    data_version: int = 3700,
+    relief: bool = False,
+) -> SaveFixture:
+    """在 ``root`` 下造一份完整的合成存档。
+
+    ``relief=True`` 时把两个区块的地表做成起伏的（小丘 + 一片低于海平面的坑），
+    用来给预览图 / 明暗渲染做素材；默认仍是一整块平地，因为既有测试断言
+    ``min_ground == max_ground``。
+    """
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     fixture = SaveFixture(root=root)
     seed = fixture.seed if seed is None else seed
+    grounds = (
+        [_relief_ground(0), _relief_ground(16)] if relief else [None, None]
+    )
 
     # ---- level.dat
     _write_gzip(
@@ -565,8 +609,14 @@ def build_save(root: Path | str, *, seed: int | None = None, data_version: int =
     # 时间戳故意跨 4 天：既验证时间戳表解析，也让活跃日历有东西可画
     overworld = root / "dimensions" / "minecraft" / "overworld"
     chunks = [
-        (CHUNK_X, CHUNK_Z, _chunk_tree(cx=CHUNK_X, cz=CHUNK_Z)),
-        (CHUNK_X + 1, CHUNK_Z, _chunk_tree(cx=CHUNK_X + 1, cz=CHUNK_Z, with_chest=False)),
+        (CHUNK_X, CHUNK_Z, _chunk_tree(cx=CHUNK_X, cz=CHUNK_Z, ground=grounds[0])),
+        (
+            CHUNK_X + 1,
+            CHUNK_Z,
+            _chunk_tree(
+                cx=CHUNK_X + 1, cz=CHUNK_Z, with_chest=False, ground=grounds[1]
+            ),
+        ),
     ]
     _write_region(
         overworld / "region" / "r.0.0.mca",

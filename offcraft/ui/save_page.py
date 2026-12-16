@@ -22,6 +22,7 @@ from typing import Any, Callable, Iterable, Sequence
 from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -47,7 +48,9 @@ from offcraft.saves.model import (
     SaveScanOptions,
     TimelineEvent,
 )
+from offcraft.saves.preview import Marker, PreviewGrid, render_preview
 from offcraft.saves.report import scan_save
+from offcraft.saves.seed import seed_hex, slime_grid
 from offcraft.ui.icons import icon_pixmap
 from offcraft.ui.theme import (
     ACCENT,
@@ -77,6 +80,10 @@ DEFAULT_OPTIONS = SaveScanOptions(
     read_poi=True,
     read_maps=True,
     map_limit=24,
+    # 预览图最终只缩到 320 像素，400 个区块就已经远超屏幕能分辨的密度；
+    # 用 1200 是给"想看清家门口那条河"留的余量，再多只是白占内存。
+    read_preview=True,
+    preview_limit=1200,
 )
 
 #: 侧边留白（与版本设置页保持一致）
@@ -376,6 +383,137 @@ class _MapTile(QWidget):
         super().mouseReleaseEvent(event)
 
 
+class _PreviewView(QWidget):
+    """世界俯视图：一张 ``render_preview`` 出来的位图 + 两个开关。
+
+    渲染内核在 :mod:`offcraft.saves.preview`（纯 stdlib，输出 RGB888 字节），
+    这里只负责把字节包成 ``QImage`` 并响应开关——**不缓存 pixmap 之外的任何
+    东西**，因为切开关要重新渲一次（几十毫秒，够快）。
+
+    ``QImage`` 必须持有那份 ``bytes`` 的生命周期：``QImage(data, ...)`` 只存指针，
+    所以这里把字节挂在 ``self._buffer`` 上，并且 ``copy()`` 一份再交给 ``QPixmap``
+    （``QPixmap`` 在 GUI 线程外构造不安全，页面这里都在主线程，没问题）。
+    """
+
+    def __init__(
+        self,
+        grid: PreviewGrid | None,
+        *,
+        slime_cells: Sequence[tuple[int, int]] = (),
+        markers: Sequence[Any] = (),
+        size: int = 320,
+        relief: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.grid = grid
+        self.slime_cells = tuple(slime_cells)
+        self.markers = tuple(markers)
+        self.size = size
+        self._buffer: bytes | None = None
+        self.image: Any = None
+
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(SPACE["sm"])
+
+        self.picture = QLabel()
+        self.picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.picture.setStyleSheet(f"border: 1px solid {BORDER}; border-radius: 6px;")
+        # 空态给个矮一点的框：没有图的时候没必要占满 320 的方块
+        self.picture.setFixedSize(size, size // 3)
+        column.addWidget(self.picture, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(SPACE["md"])
+        self.relief_check = QCheckBox("地形明暗")
+        self.relief_check.setChecked(relief)
+        self.relief_check.toggled.connect(self.refresh)
+        controls.addWidget(self.relief_check)
+        self.slime_check = QCheckBox("史莱姆区块")
+        self.slime_check.setChecked(bool(self.slime_cells))
+        self.slime_check.setEnabled(bool(self.slime_cells))
+        self.slime_check.toggled.connect(self.refresh)
+        controls.addWidget(self.slime_check)
+        self.caption = QLabel("")
+        self.caption.setObjectName("mutedSmall")
+        controls.addWidget(self.caption, 1)
+        column.addLayout(controls)
+
+        self.refresh()
+
+    def refresh(self, *_args: Any) -> None:
+        """按当前开关重渲一张图；没有数据时显示占位文字。"""
+        if self.grid is None or not self.grid.chunks:
+            self._show_empty()
+            return
+        slime = self.slime_cells if self.slime_check.isChecked() else ()
+        image = render_preview(
+            self.grid,
+            size=self.size,
+            slime_cells=slime,
+            markers=self.markers,
+            relief=self.relief_check.isChecked(),
+        )
+        if image is None:
+            self._show_empty()
+            return
+        self.image = image
+        self._buffer = image.rgb
+        # Format_RGB888 的内存布局就是行优先 R G B，和渲染内核的输出一致，
+        # 不用像地图那样手工换成 BGRA。
+        qimage = QImage(
+            self._buffer,
+            image.width,
+            image.height,
+            3 * image.width,
+            QImage.Format.Format_RGB888,
+        )
+        pixmap = QPixmap.fromImage(qimage.copy())
+        # 渲染内核只缩不放：小存档（比如刚开局只跑过 2×1 个区块）渲出来是
+        # 32×16 这种小图，直接在 320 的框里居中会是一片留白、什么都看不清。
+        # 这里按**整数倍最近邻**放大到刚好填满框：整数倍保证每个源像素变成
+        # 同样大的方块（不会出现粗细不均的接缝），最近邻保证像素画不糊。
+        scale = max(
+            1,
+            min(
+                self.size // max(image.width, 1),
+                self.size // max(image.height, 1),
+            ),
+        )
+        if scale > 1:
+            pixmap = pixmap.scaled(
+                image.width * scale,
+                image.height * scale,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+        # 框跟着图走：存档很扁（比如 2×1 区块）时按宽高比收窄高度，
+        # 否则图片贴在 320 见方的框顶，下面留一大片白。
+        width = min(pixmap.width(), self.size)
+        height = max(
+            SPACE["2xl"],
+            min(self.size, int(round(width * pixmap.height() / max(pixmap.width(), 1)))),
+        )
+        self.picture.setFixedSize(width, height)
+        self.picture.setPixmap(pixmap)
+        self.picture.setText("")
+        low, high = self.grid.height_range()
+        span = f"Y {low} ~ {high}" if low or high else "无高度图"
+        zoom = f" · {scale}× 放大" if scale > 1 else ""
+        self.caption.setText(
+            f"{self.grid.chunk_width} × {self.grid.chunk_height} 区块 · "
+            f"{self.grid.chunk_count:,} 个已扫描 · {span}{zoom}"
+        )
+
+    def _show_empty(self) -> None:
+        self.picture.setPixmap(QPixmap())
+        self.picture.setFixedSize(self.size, self.size // 3)
+        self.picture.setText("这个存档还没有可画的高度图")
+        self.caption.setText("")
+
+
 # --------------------------------------------------------------------- 页面
 class SavePage(QWidget):
     """存档详情页。
@@ -638,6 +776,8 @@ class SavePage(QWidget):
         self.badge_row.addStretch(1)
 
         self._render_overview(report)
+        self._render_preview(report)
+        self._render_seed(report)
         self._render_world(report)
         self._render_timeline(report)
         if report.players:
@@ -725,6 +865,105 @@ class SavePage(QWidget):
         title.setProperty("role", "h3")
         card.add(title)
         card.add_layout(grid)
+        self.content_layout.addWidget(card)
+
+    # ---- 世界预览
+    def _render_preview(self, report: SaveReport) -> None:
+        """从扫描顺带采到的区块高度图渲一张俯视图。
+
+        数据是"白捡"的（高度图本来就要解），所以真正贵的只有渲染那几十毫秒；
+        图只画主世界，下界/末地拼进去只会把主世界的 Y 范围挤满。
+        """
+        chunks = list(report.preview_chunks or [])
+        grid = PreviewGrid.build(chunks) if chunks else None
+        card, body = self._card(
+            "世界预览",
+            "按区块高度图俯视渲染 · 蓝色是水，绿色是陆地",
+        )
+        if grid is None or not grid.chunks:
+            body.addWidget(
+                EmptyState(
+                    "image",
+                    "没有可画的高度图",
+                    "这个存档的区块还没被解析到（或扫描预算用完了），把"
+                    "「区块扫描上限」调大再试。",
+                )
+            )
+            self.content_layout.addWidget(card)
+            return
+
+        markers: list[Any] = []
+        spawn = report.level.spawn
+        if spawn is not None and spawn.x is not None and spawn.z is not None:
+            markers.append(Marker(int(spawn.x), int(spawn.z), 0xF2C14E, "出生点"))
+        slime_cells: list[tuple[int, int]] = []
+        analysis = report.seed_analysis
+        if analysis is not None and analysis.supported and analysis.seed is not None:
+            # 只为"预览里能看到的那块区域"算一次网格：算全世界既慢又没意义。
+            slime_cells = slime_grid(
+                analysis.seed,
+                min_chunk_x=grid.min_chunk_x,
+                min_chunk_z=grid.min_chunk_z,
+                max_chunk_x=grid.max_chunk_x,
+                max_chunk_z=grid.max_chunk_z,
+                limit=20000,
+            ).cells
+        view = _PreviewView(grid, slime_cells=slime_cells, markers=markers, size=320)
+        body.addWidget(view, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.content_layout.addWidget(card)
+
+    # ---- 种子推算
+    def _render_seed(self, report: SaveReport) -> None:
+        """种子卡片：种子本体（十六进制 / 文本）+ 精确可算的史莱姆区块结论。"""
+        analysis = report.seed_analysis
+        seed = report.level.seed
+        card, body = self._card(
+            "种子推算",
+            "只有种子 + 纯数学能精确复现的东西才在这里出现",
+        )
+        if seed is None:
+            body.addWidget(
+                EmptyState(
+                    "keyboard",
+                    "存档里没有世界种子",
+                    "服务器或某些地图会隐藏种子，这种情况下任何推算都是猜的，不做。",
+                )
+            )
+            self.content_layout.addWidget(card)
+            return
+
+        body.addWidget(_kv_row("种子", str(seed), mono=True))
+        body.addWidget(_kv_row("十六进制", seed_hex(seed), mono=True))
+        if analysis is not None:
+            if analysis.nearest is not None:
+                nearest = analysis.nearest
+                # 到出生点的距离：区块坐标 → 方块坐标，再按欧氏距离
+                center_x, center_z = 0, 0
+                spawn = report.level.spawn
+                if spawn is not None:
+                    center_x, center_z = int(spawn.x) // 16, int(spawn.z) // 16
+                dx = (nearest[0] - center_x) * 16
+                dz = (nearest[1] - center_z) * 16
+                dist = (dx * dx + dz * dz) ** 0.5
+                body.addWidget(
+                    _kv_row(
+                        "最近史莱姆",
+                        f"区块 {nearest[0]}, {nearest[1]}  ·  约 {dist:.0f} 格  ·  "
+                        f"Y 0~39 出史莱姆",
+                    )
+                )
+            nearby = analysis.slime_chunks
+            if nearby:
+                preview_cells = "  ".join(f"{cx},{cz}" for cx, cz in nearby[:6])
+                more = f"  …（共 {len(nearby)} 个）" if len(nearby) > 6 else ""
+                body.addWidget(_kv_row("附近区块", preview_cells + more, mono=True))
+            else:
+                body.addWidget(_kv_row("附近区块", "半径内没有史莱姆区块"))
+            for note in analysis.notes:
+                label = QLabel(f"· {note}")
+                label.setObjectName("mutedSmall")
+                label.setWordWrap(True)
+                body.addWidget(label)
         self.content_layout.addWidget(card)
 
     # ---- 世界

@@ -78,6 +78,7 @@ from offcraft.saves.palette import (
     section_blocks,
     section_biomes,
 )
+from offcraft.saves.seed import analyze_seed
 
 __all__ = ["save_summary", "scan_save"]
 
@@ -664,11 +665,14 @@ def _scan_region_folder(
     containers: list[Container],
     structures: list[StructureRef],
     stats: dict,
+    preview_chunks: list[Any] | None = None,
+    preview_budget: list[int] | None = None,
 ) -> tuple[int, int, int]:
     """扫一个 ``region/`` 目录。
 
     返回 ``(区域文件数, 区块总数, 完整区块数)``；同时把方块/生物群系/高度统计
-    累加到传入的容器里。
+    累加到传入的容器里。``preview_chunks`` 非空时顺带收集世界预览用的逐区块
+    数据，上限由 ``preview_budget``（单元素列表，原地扣减）控制。
     """
     files = _region_files(folder)
     total = 0
@@ -711,6 +715,7 @@ def _scan_region_folder(
             status = _chunk_status(chunk)
             if _is_full(status):
                 full += 1
+            want_preview = preview_chunks is not None and (preview_budget is None or preview_budget[0] > 0)
             _absorb_chunk(
                 chunk,
                 allow_blocks=block_budget[0] > 0,
@@ -720,13 +725,13 @@ def _scan_region_folder(
                 containers=containers,
                 structures=structures,
                 stats=stats,
+                preview_chunks=preview_chunks if want_preview else None,
             )
+            if want_preview and preview_budget is not None:
+                preview_budget[0] -= 1
             if block_budget[0] > 0:
                 block_budget[0] -= 1
         total += present
-    stats["broken"] = stats.get("broken", 0) + broken
-    stats["parsed"] = stats.get("parsed", 0) + parsed
-    return real_files, total, full
     stats["broken"] = stats.get("broken", 0) + broken
     stats["parsed"] = stats.get("parsed", 0) + parsed
     return real_files, total, full
@@ -742,8 +747,15 @@ def _absorb_chunk(
     containers: list[Container],
     structures: list[StructureRef],
     stats: dict,
+    preview_chunks: list[Any] | None = None,
 ) -> None:
-    """从一个区块里抽取：方块统计、生物群系、高度、容器、结构。"""
+    """从一个区块里抽取：方块统计、生物群系、高度、容器、结构。
+
+    ``preview_chunks`` 非空时还会顺带产出一个
+    :class:`offcraft.saves.preview.PreviewChunk`（256 个绝对地表高度 + 主导群系
+    + 顶层方块）。高度图本来就要解，群系/方块统计也已经在下面的循环里算过，
+    所以这份数据几乎是"白捡"的——只是多做一次 ``most_common(1)``。
+    """
     data_version = _int(chunk.get("DataVersion"))
     scheme = pick_scheme(data_version) if data_version is not None else SCHEME_COMPACT
     stats["data_version"] = max(stats.get("data_version") or 0, data_version or 0) or None
@@ -753,17 +765,19 @@ def _absorb_chunk(
         stats["legacy"] = True
     # 高度图（1.18+ 存的是相对世界底部的偏移，要加回 minY * 16；值本身是
     # "地面上方第一格空气的 Y"，所以再减 1 才是地表方块的 Y）
+    heights: list[int] = []
     heightmaps = _dict(chunk.get("Heightmaps"))
     for name in ("MOTION_BLOCKING", "WORLD_SURFACE", "OCEAN_FLOOR"):
         longs = heightmaps.get(name)
         if isinstance(longs, list) and longs:
             values = decode_heightmap(longs, 256)
             offset = min_y * 16
+            heights = [offset + value - 1 if value else -1 for value in values]
             for value in values:
                 if value:
                     ground_values.append(offset + value - 1)
             break
-    # 区块坐标（用于结构去重）
+    # 区块坐标（用于结构去重 / 预览拼图）
     cx = _int(chunk.get("xPos"), 0) or 0
     cz = _int(chunk.get("zPos"), 0) or 0
 
@@ -785,39 +799,61 @@ def _absorb_chunk(
             containers.append(container)
 
     sections = _list(chunk.get("sections") or chunk.get("Sections"))
-    if not allow_blocks:
-        return
-    # 方块 / 生物群系统计：只解前 _MAX_SECTIONS 个区段，且跳过纯空气区段
-    for section in sections[:_MAX_SECTIONS]:
-        node = _dict(section)
-        try:
-            palette, indices = section_blocks(node, scheme=scheme)
-        except (NBTError, ValueError):
-            continue
-        if not indices:
-            continue
-        counts = _count_indices(indices, len(palette))
-        for index, amount in counts.items():
-            name = palette[index][0] if index < len(palette) else ""
-            if not name:
+    # 区块级计数器（只为预览取"这个区块的主导群系 / 顶层方块"）：先在本区块
+    # 内累计，最后一次性 update 到全局 Counter。解 4096 项索引的循环不变，
+    # 只是把累加目标换成局部字典，命中次数少得多。
+    chunk_blocks: Counter = Counter()
+    chunk_biomes: Counter = Counter()
+    if allow_blocks:
+        # 方块 / 生物群系统计：只解前 _MAX_SECTIONS 个区段，且跳过纯空气区段
+        for section in sections[:_MAX_SECTIONS]:
+            node = _dict(section)
+            try:
+                palette, indices = section_blocks(node, scheme=scheme)
+            except (NBTError, ValueError):
                 continue
-            if is_air_block(name):
-                # 空气单独计数：它永远是第一名（约占 80%），放在"出现最多的方块"
-                # 里会把整张榜都挤成一条"空气 + 一堆 0 长度条"。
-                stats["air"] = stats.get("air", 0) + amount
+            if not indices:
                 continue
-            block_counter[name] += amount
-            stats["solid"] = stats.get("solid", 0) + amount
-        try:
-            biomes, biome_indices = section_biomes(node, scheme=scheme)
-        except (NBTError, ValueError):
-            continue
-        if biomes and biome_indices:
-            biome_counts = _count_indices(biome_indices, len(biomes))
-            for index, amount in biome_counts.items():
-                name = biomes[index] if index < len(biomes) else ""
-                if name:
-                    biome_counter[name] += amount
+            counts = _count_indices(indices, len(palette))
+            for index, amount in counts.items():
+                name = palette[index][0] if index < len(palette) else ""
+                if not name:
+                    continue
+                if is_air_block(name):
+                    # 空气单独计数：它永远是第一名（约占 80%），放在"出现最多的方块"
+                    # 里会把整张榜都挤成一条"空气 + 一堆 0 长度条"。
+                    stats["air"] = stats.get("air", 0) + amount
+                    continue
+                chunk_blocks[name] += amount
+                stats["solid"] = stats.get("solid", 0) + amount
+            try:
+                biomes, biome_indices = section_biomes(node, scheme=scheme)
+            except (NBTError, ValueError):
+                continue
+            if biomes and biome_indices:
+                biome_counts = _count_indices(biome_indices, len(biomes))
+                for index, amount in biome_counts.items():
+                    name = biomes[index] if index < len(biomes) else ""
+                    if name:
+                        chunk_biomes[name] += amount
+        if chunk_blocks:
+            block_counter.update(chunk_blocks)
+        if chunk_biomes:
+            biome_counter.update(chunk_biomes)
+
+    if preview_chunks is not None:
+        # 延迟导入：preview 模块只在这一步用，且不能让存档解析在没有它时失败
+        from offcraft.saves.preview import PreviewChunk
+
+        preview_chunks.append(
+            PreviewChunk(
+                chunk_x=cx,
+                chunk_z=cz,
+                heights=tuple(heights) if heights else (-1,) * 256,
+                biome=(chunk_biomes.most_common(1)[0][0] if chunk_biomes else ""),
+                top_block=(chunk_blocks.most_common(1)[0][0] if chunk_blocks else ""),
+            )
+        )
 
 
 def _count_indices(indices: list[int], palette_size: int) -> dict[int, int]:
@@ -1439,6 +1475,11 @@ def scan_save(
     chunk_stats: dict[str, Any] = {}
     activity: Counter = Counter()
     total_dims = max(len(dimensions), 1)
+    # 世界预览只对主世界（overworld）采集：它是"我家附近长什么样"的那张图，
+    # 下界/末地拼进去只会把主世界的方块范围挤满。预算单位是"区块"。
+    preview_chunks: list[Any] = []
+    preview_budget = [max(int(options.preview_limit), 0)] if options.read_preview else None
+    preview_dimension = "minecraft:overworld"
 
     for index, (key, folder) in enumerate(dimensions):
         if cancelled():
@@ -1468,6 +1509,12 @@ def scan_save(
                         containers=containers,
                         structures=structures,
                         stats=chunk_stats,
+                        preview_chunks=(
+                            preview_chunks
+                            if preview_budget is not None and key == preview_dimension
+                            else None
+                        ),
+                        preview_budget=preview_budget,
                     )
                     parsed = int(chunk_stats.get("parsed", 0)) - parsed_before
                 except (OSError, RegionFormatError, NBTError) as exc:
@@ -1515,6 +1562,7 @@ def scan_save(
     # ---- 汇总区块统计
     report.containers = containers
     report.structures = structures
+    report.preview_chunks = preview_chunks
     report.chunks = ChunkStats(
         count=sum(item.chunk_total for item in report.dimensions),
         full_count=sum(item.chunk_full for item in report.dimensions),
@@ -1565,9 +1613,41 @@ def scan_save(
             extras[label] = str(path)
     report.extras = extras
 
+    # ---- 种子推算
+    # 只做"种子 + 纯数学"就能逐位复现的结论（史莱姆区块、文本种子、十六进制），
+    # 要塞/村庄/群系需要完整世界生成噪声，这一层明确不做（见 seed 模块 docstring）。
+    # 开销只有"扫一块 97×97 的区块网格"，和 read_preview 无关，所以总是做。
+    step(0.97, "推算种子")
+    try:
+        report.seed_analysis = _analyze_seed_for(report)
+    except Exception as exc:  # noqa: BLE001 - 推算失败绝不能影响主扫描
+        report.warnings.append(f"种子推算失败：{exc}")
+
     report.elapsed = time.perf_counter() - started
     step(1.0, "完成")
     return report
+
+
+def _analyze_seed_for(report: SaveReport) -> Any:
+    """按存档内容挑一个合适的推算中心（出生点 → 主玩家位置 → 原点）。"""
+    center_x = 0
+    center_z = 0
+    spawn = report.level.spawn
+    if spawn is not None and spawn.x is not None and spawn.z is not None:
+        center_x = int(spawn.x) // 16
+        center_z = int(spawn.z) // 16
+    elif report.players:
+        first = report.players[0]
+        if first.pos is not None:
+            center_x = int(first.pos[0]) // 16
+            center_z = int(first.pos[2]) // 16
+    return analyze_seed(
+        report.level.seed,
+        center_x=center_x,
+        center_z=center_z,
+        radius=48,
+        data_version=report.level.data_version,
+    )
 
 
 def _count_only(folder: Path) -> tuple[int, int, int]:

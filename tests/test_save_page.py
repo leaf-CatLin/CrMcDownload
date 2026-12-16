@@ -140,6 +140,172 @@ class SavePageTests(_TempCase):
             page.deleteLater()
             _APP.processEvents()
 
+    def test_page_renders_preview_card(self) -> None:
+        """世界预览卡：扫描要顺带采到高度图，并真的画出一张位图。"""
+        page = self._page()
+        try:
+            assert page.report is not None
+            # 预览数据来自区块 Heightmaps，扫描预算内必须采到
+            self.assertTrue(page.report.preview_chunks)
+            from offcraft.saves.preview import PreviewGrid, render_preview
+
+            grid = PreviewGrid.build(page.report.preview_chunks)
+            self.assertGreaterEqual(grid.chunk_count, 1)
+            # 合成存档的地表是平的（fixture 里 GROUND_Y），但必须有真实高度
+            low, high = grid.height_range()
+            self.assertGreater(high, 0)
+            image = render_preview(grid, size=320)
+            self.assertIsNotNone(image)
+            assert image is not None
+            self.assertEqual(len(image.rgb), image.width * image.height * 3)
+
+            texts = {label.text() for label in page.findChildren(QLabel)}
+            self.assertIn("世界预览", texts)
+            # 图片控件必须真的拿到了 pixmap（不是占位文字）
+            from offcraft.ui.save_page import _PreviewView
+
+            views = page.findChildren(_PreviewView)
+            self.assertEqual(len(views), 1)
+            self.assertFalse(views[0].picture.pixmap().isNull())
+        finally:
+            page.shutdown()
+            page.deleteLater()
+            _APP.processEvents()
+
+    def test_page_renders_seed_card(self) -> None:
+        """种子推算卡：种子本体 + 十六进制 + 史莱姆结论都要出现。"""
+        page = self._page()
+        try:
+            assert page.report is not None
+            analysis = page.report.seed_analysis
+            self.assertIsNotNone(analysis)
+            assert analysis is not None
+            self.assertTrue(analysis.supported)
+            self.assertEqual(analysis.seed, self.fixture.seed)
+
+            from offcraft.saves.seed import seed_hex
+
+            texts = {label.text() for label in page.findChildren(QLabel)}
+            self.assertIn("种子推算", texts)
+            self.assertIn(str(self.fixture.seed), texts)
+            # 十六进制形态也要能复制（负数会是 16 位补码）
+            self.assertIn(seed_hex(self.fixture.seed), texts)
+            self.assertTrue(analysis.notes)
+        finally:
+            page.shutdown()
+            page.deleteLater()
+            _APP.processEvents()
+
+    def test_preview_toggles_rerender(self) -> None:
+        """两个开关都要能重渲，且不抛异常（离屏环境下尤其容易踩 QPixmap）。"""
+        page = self._page()
+        try:
+            from offcraft.ui.save_page import _PreviewView
+
+            view = page.findChildren(_PreviewView)[0]
+            relief_pixmap = view.picture.pixmap().cacheKey()
+            view.relief_check.setChecked(False)
+            _APP.processEvents()
+            self.assertIsNotNone(view.image)
+            # 关掉明暗后必须重新生成 pixmap（不是复用旧的那张）
+            self.assertNotEqual(relief_pixmap, view.picture.pixmap().cacheKey())
+            view.relief_check.setChecked(True)
+            _APP.processEvents()
+            self.assertIsNotNone(view.image)
+        finally:
+            page.shutdown()
+            page.deleteLater()
+            _APP.processEvents()
+
+    def test_relief_shading_needs_slopes(self) -> None:
+        """明暗开关在**有起伏**的地形上才应该改变像素。
+
+        合成存档的地表是平的（fixture 里全是 ``GROUND_Y``），斜率处处为 0，
+        所以 ``relief=True`` 和 ``False`` 渲出来必然一模一样——拿它当断言会
+        变成假通过。这里手工造一个台阶地形，确保明暗真的起作用。
+        """
+        from offcraft.saves.preview import PreviewChunk, PreviewGrid, render_preview
+
+        chunks = []
+        for chunk_z in range(4):
+            for chunk_x in range(4):
+                heights = tuple(
+                    40 + 6 * ((chunk_x * 16 + x) // 8) + 3 * ((chunk_z * 16 + z) // 8)
+                    for z in range(16)
+                    for x in range(16)
+                )
+                chunks.append(
+                    PreviewChunk(
+                        chunk_x=chunk_x,
+                        chunk_z=chunk_z,
+                        heights=heights,
+                        biome="minecraft:plains",
+                    )
+                )
+        grid = PreviewGrid.build(chunks)
+        flat = render_preview(grid, size=128, relief=False)
+        relief = render_preview(grid, size=128, relief=True)
+        assert flat is not None and relief is not None
+        self.assertEqual((flat.width, flat.height), (relief.width, relief.height))
+        self.assertNotEqual(flat.rgb, relief.rgb)
+        # 而平地在两种模式下必须完全一致（说明明暗只由坡度决定）
+        level = [
+            PreviewChunk(
+                chunk_x=cx, chunk_z=cz, heights=(64,) * 256, biome="minecraft:plains"
+            )
+            for cz in range(2)
+            for cx in range(2)
+        ]
+        level_grid = PreviewGrid.build(level)
+        self.assertEqual(
+            render_preview(level_grid, size=64, relief=True).rgb,
+            render_preview(level_grid, size=64, relief=False).rgb,
+        )
+
+    def test_page_survives_missing_seed(self) -> None:
+        """没有种子的存档：种子卡走空态，不能整页报错。
+
+        种子有三个可能的落脚点，必须都摘掉才是"真的读不到"：
+        ``level.dat`` 的 ``WorldGenSettings.seed``（1.16+）、老版本的
+        ``level.dat.RandomSeed``，以及新版拆分出来的
+        ``data/minecraft/world_gen_settings.dat``（``report`` 会用它**覆盖**
+        ``level.dat`` 里的值，只删 ``level.dat`` 那条是无效的）。
+        """
+        save = build_save(self.tmp / "无种子")
+        from offcraft.saves.nbt import load_dat, save_dat
+
+        tree = load_dat(save.level_dat)
+        tree["Data"].pop("WorldGenSettings", None)
+        tree["Data"].pop("RandomSeed", None)
+        save_dat(save.level_dat, tree)
+        split = save.root / "data" / "minecraft" / "world_gen_settings.dat"
+        if split.is_file():
+            # 注意这层包装：文件是 {"data": {...}, "DataVersion": n}，
+            # ``_load_world_file`` 会把外层剥掉再返回里面的 payload。
+            gen = load_dat(split)
+            payload = gen.get("data") if isinstance(gen.get("data"), dict) else gen
+            payload.pop("seed", None)
+            save_dat(split, gen)
+
+        page = SavePage(self.window, save.root, autoscan=False)
+        page.start_scan()
+        self._wait(page)
+        try:
+            assert page.report is not None
+            self.assertIsNone(page.report.level.seed)
+            analysis = page.report.seed_analysis
+            self.assertIsNotNone(analysis)
+            assert analysis is not None
+            self.assertFalse(analysis.supported)
+            self.assertIsNone(analysis.nearest)
+            self.assertTrue(analysis.notes)
+            # 预览仍然应该能画（它只依赖区块高度图，和种子无关）
+            self.assertTrue(page.report.preview_chunks)
+        finally:
+            page.shutdown()
+            page.deleteLater()
+            _APP.processEvents()
+
     def test_shutdown_cancels_scan(self) -> None:
         page = SavePage(self.window, self.fixture.root, autoscan=False)
         page.shutdown()

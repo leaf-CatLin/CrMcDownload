@@ -563,6 +563,12 @@ class SaveScanOptions:
     read_maps: bool = True
     #: 最多展示多少张地图
     map_limit: int = 24
+    #: 是否顺带采集"世界预览"要用的每区块高度图 / 群系 / 顶层方块。
+    #: 这些数据本来就随区块 NBT 一起读出来了（高度图在 ``Heightmaps`` 里、
+    #: 群系在 ``sections[].biomes`` 里），所以几乎不增加额外 I/O，只是多留一份。
+    read_preview: bool = True
+    #: 预览最多保留多少个区块（超出部分丢弃：图再大也只会缩到几百像素）
+    preview_limit: int = 4096
 
 
 @dataclass(slots=True)
@@ -600,6 +606,12 @@ class SaveReport:
     warnings: list[str] = field(default_factory=list)
     #: 存档目录里发现的其它文件（数据包、日志、图标…）
     extras: dict[str, str] = field(default_factory=dict)
+    #: 「世界预览」用的逐区块数据（:class:`offcraft.saves.preview.PreviewChunk`）。
+    #: 用 ``Any`` 承载是为了让模型层不反向依赖渲染层（preview 依赖 model 的数据形状，
+    #: 而不是反过来）。UI 侧用 :func:`offcraft.saves.preview.PreviewGrid.build` 组装。
+    preview_chunks: list[Any] = field(default_factory=list)
+    #: 种子推算结果（:class:`offcraft.saves.seed.SeedAnalysis`），种子缺失时为 ``None``
+    seed_analysis: Any = None
 
     # ------------------------------------------------------------ 便利属性
     @property
