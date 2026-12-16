@@ -1,4 +1,4 @@
-﻿# 路线图
+# 路线图
 
 | 里程碑 | 内容 | 状态 |
 | --- | --- | --- |
@@ -34,7 +34,7 @@
 
 | 仓库 | 命令 | 数量 |
 | --- | --- | --- |
-| `user` | `python -m unittest discover -s tests` | 492（`test_theme` / `test_icons` / `test_content_autoload` / `test_java_autofix` / `test_skin_pack` / `test_ux_features` / `test_updater` / `test_microsoft_auth` 需要 PyQt6，位于 dev 依赖组） |
+| `user` | `python -m unittest discover -s tests` | 640（`test_theme` / `test_icons` / `test_content_autoload` / `test_java_autofix` / `test_skin_pack` / `test_ux_features` / `test_updater` / `test_microsoft_auth` 需要 PyQt6，位于 dev 依赖组） |
 | `server` | `python -m pytest tests -q`（或 `unittest discover`） | 206 |
 | `user-downloader` / `user-launcher` / `user-ui` | 同上 | 快照落后于 `user`，未随 0.8.x 同步 |
 
